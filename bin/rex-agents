@@ -130,6 +130,12 @@ def rex(*args):
         return None
 
 
+# Rex 1.0.1 doesn't set REX_SESSION in a pane, so ask the server which session
+# this pane is in.
+if not SELF_SESSION and SELF_BLOCK:
+    SELF_SESSION = (rex("whoami", "--json") or {}).get("session_id")
+
+
 def mtime_of(path):
     try:
         return os.stat(path).st_mtime_ns
@@ -193,9 +199,10 @@ def panel_block(node):
 
 
 def fit_width():
-    """Size this pane to PANEL_COLUMNS when it sits on either edge of its tab."""
+    """Size this pane to PANEL_COLUMNS when it sits on either edge of its tab.
+    Returns False while the pane sizes are still placeholders."""
     if not (SELF_BLOCK and SELF_SESSION):
-        return
+        return True
     view = rex("session", "inspect", SELF_SESSION, "--json") or {}
     for window in view.get("windows", []):
         for layer in window.get("layers", []):
@@ -225,7 +232,7 @@ def fit_width():
             size = rex("block", "call", "-s", SELF_SESSION, "-b", node["block_id"], "size") or {}
             share = (node.get("rect") or [0, 0, 0])[2]
             if not (size.get("columns") and share):
-                return
+                return False
             total = size["columns"] / share  # the whole tab, in columns
             current = split.get("ratio", 0.5)
             if sized:
@@ -243,7 +250,8 @@ def fit_width():
                 args = {"direction": "horizontal", "before_block_id": before_id,
                         "after_block_id": after_id, "ratio": ratio}
                 rex("api", "call", "-s", SELF_SESSION, "session.resize_pane", json.dumps(args))
-            return
+            return True
+    return True
 
 
 def app_clients():
@@ -640,6 +648,18 @@ def main():
     rows, cursor, seen, last_render, usage_seen = None, 0, None, 0.0, None
 
     resized_at = None  # when the pane last changed size, until the width is checked
+    width_retry_at = None  # when to check the width again while its size is a placeholder
+    width_retries = 0
+
+    def check_width(retries=10):
+        """Fit the width, retrying while the pane's size is still a placeholder."""
+        nonlocal width_retry_at, width_retries
+        if fit_width() or retries <= 0:
+            width_retry_at = None
+            width_retries = 0
+            return
+        width_retries = retries - 1
+        width_retry_at = time.monotonic() + RESIZE_SETTLE
 
     def on_resize(*_):
         global sized
@@ -669,7 +689,7 @@ def main():
     follow_focus()
     render(rows, cursor)
     last_render = time.monotonic()
-    fit_width()
+    check_width()
     try:
         while True:
             mtime = state_mtime()
@@ -692,7 +712,10 @@ def main():
             # (such as another app taking over the size) has settled.
             if resized_at and time.monotonic() - resized_at >= RESIZE_SETTLE:
                 resized_at = None
-                fit_width()
+                check_width()
+            if width_retry_at and time.monotonic() >= width_retry_at:
+                width_retry_at = None
+                check_width(width_retries)
             refresh_usage()
             usage_mtime = mtime_of(USAGE)
             if usage_mtime != usage_seen:
