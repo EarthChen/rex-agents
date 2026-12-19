@@ -108,6 +108,7 @@ function M.setup(opts)
   if side ~= "left" and side ~= "right" then
     error("rex-agents: side must be \"left\" or \"right\"", 0)
   end
+  local repository_rows = opts.repository_rows ~= false
 
   rex.action{
     name        = "agents_panel",
@@ -150,7 +151,7 @@ function M.setup(opts)
 
       local rex_bin = find_rex(opts.rex_bin)
       local argv = { rex_bin, "do", "--all", COLLECTOR, "panel=" .. PANEL_BIN, "columns=" .. columns,
-                     "side=" .. side, "rex=" .. rex_bin }
+                     "side=" .. side, "repos=" .. (repository_rows and "1" or "0"), "rex=" .. rex_bin }
       local orbit = orbit_command(opts)
       if orbit then
         argv[#argv + 1] = "orbit=" .. rex.json.encode(orbit)

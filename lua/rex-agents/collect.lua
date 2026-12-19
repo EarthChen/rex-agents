@@ -1,7 +1,8 @@
 -- rex-agents collector. The agents_panel action runs one copy with:
 --
 --   rex do --all collect.lua panel=<path to bin/rex-agents> columns=<width> rex=<path to rex>
---     [side=left|right] [orbit=<rex-orbit command as JSON> orbit_height=<share of the panel's height>]
+--     [side=left|right] [repos=1|0]
+--     [orbit=<rex-orbit command as JSON> orbit_height=<share of the panel's height>]
 --
 -- Keeps an "agents" pane on the left or right edge of every tab, including tabs
 -- created later, and writes every pane whose program reports status to
@@ -22,6 +23,7 @@ local PANEL_LABEL = scan.PANEL_LABEL
 local PANEL_COMMAND = rex.args.panel
 local PANEL_COLUMNS = tonumber(rex.args.columns) or 29
 local SIDE = rex.args.side == "left" and "left" or "right"
+local REPOSITORY_ROWS = tostring(rex.args.repos or "1") ~= "0"
 local REX = rex.args.rex or "rex"
 local ORBIT_LABEL = "agents-orbit"
 -- rex do decodes a JSON value given as key=value, so orbit arrives as a table.
@@ -100,7 +102,8 @@ local function add_panel(sid, window)
         block = {
           flavor  = "com.superlogical.terminal.shell",
           label   = PANEL_LABEL,
-          options = { command = { PANEL_COMMAND, "--columns", tostring(PANEL_COLUMNS), "--state", STATE } },
+          options = { command = { PANEL_COMMAND, "--columns", tostring(PANEL_COLUMNS),
+                                 "--repos", REPOSITORY_ROWS and "1" or "0", "--state", STATE } },
         },
       }
       if ORBIT_COMMAND then

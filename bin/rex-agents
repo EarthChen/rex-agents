@@ -7,7 +7,8 @@ Rows come from collect.lua, one long-running `rex do` script shared by every
 panel, which rewrites STATE whenever an agent's status changes. This process
 only watches that file, so a panel in every tab costs next to nothing.
 
-Keys: 1-9 jump to that agent, j/k or up/down move, enter jump, q quit.
+Keys: 1-9 jump to that agent, j/k or up/down move, enter jump, space or f
+fold the selected agent's repository rows, q quit.
 
 `rex-agents --pick JSON` is the Cmd+E switcher instead: a short list of the
 agents waiting on you (passed in by the agents_waiting action), which closes
@@ -39,6 +40,7 @@ def option(name, default):
 STATE = option("--state", os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
                                        "rex-agents", "state.json"))
 PANEL_COLUMNS = int(option("--columns", "29"))
+REPOSITORY_ROWS = option("--repos", "1") != "0"
 SELF_BLOCK = os.environ.get("REX_BLOCK")
 SELF_SESSION = os.environ.get("REX_SESSION")
 HOME = os.path.expanduser("~")
@@ -317,7 +319,7 @@ def git_info(cwd):
     return info
 
 
-def branch_line(info, width):
+def branch_line(info, width, indent="    "):
     state = []
     if info["changed"]:
         state.append(f"\x1b[93m●{info['changed']}\x1b[0m")
@@ -329,11 +331,114 @@ def branch_line(info, width):
         state.append("\x1b[92m✓\x1b[0m")
     # Visible width of the state part: each item is a symbol plus its digits.
     state_width = sum(len(s) - 9 for s in state) + len(state)
-    room = width - 6 - state_width  # "    ⎇ " prefix
+    room = width - len(indent) - 2 - state_width  # indent plus "⎇ "
     branch = info["branch"]
     if len(branch) > room:
         branch = branch[: max(room - 1, 0)] + "…"
-    return f"    {HINT}⎇\x1b[0m {DETAIL}{branch}\x1b[0m {' '.join(state)}"
+    return f"{indent}{HINT}⎇\x1b[0m {DETAIL}{branch}\x1b[0m {' '.join(state)}"
+
+
+_repo_cache = {}
+
+
+def expand_path(path):
+    return os.path.abspath(os.path.expanduser(path)) if path else ""
+
+
+def repo_children(cwd):
+    """First-level child directories of cwd that hold a .git entry, sorted by
+    name. Cached briefly, like git_info."""
+    if not cwd:
+        return []
+    path = expand_path(cwd)
+    now = time.monotonic()
+    hit = _repo_cache.get(path)
+    if hit and now - hit[0] < GIT_TTL:
+        return hit[1]
+    children = []
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir() and os.path.lexists(os.path.join(entry.path, ".git")):
+                        children.append({"name": entry.name, "path": entry.path})
+                except OSError:
+                    continue
+    except OSError:
+        children = []
+    children.sort(key=lambda repo: repo["name"])
+    _repo_cache[path] = (now, children)
+    return children
+
+
+def path_within(path, root):
+    """Whether the absolute path is root or a descendant of root."""
+    root = root.rstrip("/") or "/"
+    if path == root:
+        return True
+    return path.startswith(root + "/" if root != "/" else "/")
+
+
+def agents_in_repo(repo_path, rows):
+    """Local agent rows whose cwd lies inside repo_path."""
+    root = expand_path(repo_path)
+    inside = []
+    for row in rows or []:
+        if row.get("server") or row.get("type") is not None:
+            continue
+        cwd = expand_path(row.get("cwd") or "")
+        if cwd and path_within(cwd, root):
+            inside.append(row)
+    return inside
+
+
+def repo_status(repo_path, rows):
+    """Most urgent status among agents inside repo_path, or None when no
+    agent works there, plus whether one of them is in the focused pane."""
+    inside = agents_in_repo(repo_path, rows)
+    if not inside:
+        return None, False
+    status = min((row.get("state") or "idle" for row in inside),
+                 key=lambda state: ORDER.get(state, 9))
+    return status, any(row.get("here") for row in inside)
+
+
+def build_view(rows, folded):
+    """The flat display list of top-level rows and the repository rows under
+    agents whose cwd holds two or more first-level git checkouts."""
+    repos_by_parent = {}
+    if REPOSITORY_ROWS:
+        for index, row in enumerate(rows or []):
+            if row.get("server") or row.get("type") is not None:
+                continue
+            repos = repo_children(row.get("cwd") or "")
+            if len(repos) >= 2:
+                repos_by_parent[index] = repos
+    items = []
+    for index, row in enumerate(rows or []):
+        items.append(("row", index, row))
+        repos = repos_by_parent.get(index)
+        if not repos or row_key(row) in folded:
+            continue
+        for position, repo in enumerate(repos):
+            status, here = repo_status(repo["path"], rows)
+            items.append(("repo", index, {
+                "name": repo["name"],
+                "path": repo["path"],
+                "parent_key": row_key(row),
+                "status": status,
+                "here": here,
+                "last": position + 1 == len(repos),
+                "info": git_info(repo["path"]),
+            }))
+    return items, repos_by_parent
+
+
+def display_key(item):
+    kind, _, data = item
+    if kind == "row":
+        return ("row", row_key(data))
+    return ("repo", data["parent_key"], data["path"])
 
 
 # --- Usage -------------------------------------------------------------------
@@ -554,7 +659,31 @@ def host_divider(label, width):
     return lines
 
 
-def render(rows, cursor):
+def render_repo_row(repo, width, selected):
+    """Lines for one repository row under an agent's folder."""
+    connector = "    └─ " if repo["last"] else "    ├─ "
+    status = repo["status"]
+    name = repo["name"][: max(width - 12, 0)]
+    lines = []
+    if selected:
+        icon = "· " if not status else ICON.get(status, UNKNOWN_ICON)
+        marker = "▶" if repo["here"] else " "
+        line = f"{connector}{marker} {icon} {name}".ljust(width - 1)
+        lines.append(f"{SELECTED_BAR}{line}\x1b[0m")
+    else:
+        connector_part = f"{HINT}{connector}\x1b[0m"
+        marker_part = f"{HERE}▶\x1b[0m " if repo["here"] else "  "
+        icon_part = (f"{ICON.get(status, UNKNOWN_ICON)} " if status
+                     else f"{DETAIL}·\x1b[0m  ")
+        lines.append(f"{connector_part}{marker_part}{icon_part}{NAME}{name}\x1b[0m")
+    if repo["info"]:
+        indent = "       " if repo["last"] else "    │  "
+        lines.append(branch_line(repo["info"], width, indent))
+    return lines
+
+
+def render(rows, view, selected_key, folded):
+    items, repos_by_parent = view
     width = os.get_terminal_size().columns
     if not sized:
         width = min(width, EXPECTED_COLUMNS)
@@ -574,12 +703,17 @@ def render(rows, cursor):
         out.append(f"{DETAIL}  no agents reporting status\x1b[0m")
     group = None  # the host whose rows are being drawn, None for this machine
     drawn = set()
-    for i, row in enumerate(rows or []):
+    for kind, i, data in items:
+        if kind == "repo":
+            out.extend(render_repo_row(data, width,
+                                       selected_key == display_key((kind, i, data))))
+            continue
+        row = data
         if row.get("server") != group:
             group = row.get("server")
             drawn.add(group)
             out.extend(host_divider(group, width))
-        selected = i == cursor
+        selected = selected_key == ("row", row_key(row))
         key = str(i + 1) if i < 9 else " "
         if row.get("type") == "session":
             name = row["session"][: max(width - 4, 0)]  # "1 ▫ " is 4 columns
@@ -608,7 +742,12 @@ def render(rows, cursor):
             out.append(f"{WAITING_TEXT}    {reason[: max(width - 4, 0)]}\x1b[0m")
         elif row["msg"]:
             out.append(f"{DETAIL}    {row['msg'][: max(width - 4, 0)]}\x1b[0m")
-        elif row["cwd"]:
+        repos = repos_by_parent.get(i)
+        if repos and row["cwd"]:
+            leaf = os.path.basename(row["cwd"].rstrip("/")) or row["cwd"]
+            chevron = "▸" if row_key(row) in folded else "▾"
+            out.append(f"{DETAIL}    {chevron} {fit(leaf, width - 6)}\x1b[0m")
+        elif row["cwd"] and not waiting and not row["msg"]:
             leaf = os.path.basename(row["cwd"].rstrip("/")) or row["cwd"]
             out.append(f"{DETAIL}    {fit(leaf, width - 4)}\x1b[0m")
         if not row.get("server"):  # git can't see a remote host's files
@@ -645,7 +784,9 @@ def main():
     tty.setcbreak(fd)
     sys.stdout.write("\x1b[?25l\x1b[H\x1b[2J")
     sys.stdout.flush()
-    rows, cursor, seen, last_render, usage_seen = None, 0, None, 0.0, None
+    rows, selected_key, seen, last_render, usage_seen = None, None, None, 0.0, None
+    folded = set()  # agent row keys whose repository rows are folded
+    view = build_view([], folded)
 
     resized_at = None  # when the pane last changed size, until the width is checked
     width_retry_at = None  # when to check the width again while its size is a placeholder
@@ -666,28 +807,38 @@ def main():
         nonlocal resized_at
         sized = True
         resized_at = time.monotonic()
-        render(rows, cursor)
+        render(rows, view, selected_key, folded)
 
     signal.signal(signal.SIGWINCH, on_resize)
     # Draw straight away (at EXPECTED_COLUMNS until the real size arrives),
     # then check the width, which takes a few rex calls.
     rows = read_state()
+    view = build_view(rows or [], folded)
     seen = state_mtime()
     here = None  # block of the agent in the focused pane, last time we looked
 
-    def follow_focus():
-        """Move the selection to the focused agent when focus has moved, and
-        otherwise keep it on the same agent as rows are re-sorted."""
-        nonlocal cursor, here
-        now_here = next((row_key(r) for r in rows or [] if r["here"]), None)
-        target = now_here if now_here and now_here != here else selected_block
-        here = now_here
-        cursor = next((i for i, r in enumerate(rows or []) if row_key(r) == target),
-                      min(cursor, max(len(rows or []) - 1, 0)))
+    def keys_now():
+        return [display_key(item) for item in view[0]]
 
-    selected_block = None
-    follow_focus()
-    render(rows, cursor)
+    def follow_focus(previous_key, fallback_index=0):
+        """Move the selection to the focused agent when focus has moved, and
+        otherwise keep it on the same row as the list is re-sorted."""
+        nonlocal selected_key, here
+        now_here = next((row_key(r) for r in rows or [] if r["here"]), None)
+        target = ("row", now_here) if now_here and now_here != here else previous_key
+        here = now_here
+        keys = keys_now()
+        if target in keys:
+            selected_key = target
+        elif target and target[0] == "repo" and ("row", target[1]) in keys:
+            selected_key = ("row", target[1])
+        elif keys:
+            selected_key = keys[min(fallback_index, len(keys) - 1)]
+        else:
+            selected_key = None
+
+    follow_focus(None)
+    render(rows, view, selected_key, folded)
     last_render = time.monotonic()
     check_width()
     try:
@@ -697,13 +848,17 @@ def main():
                 seen = mtime
                 parsed = read_state()
                 if parsed is not None:
-                    selected_block = row_key(rows[cursor]) if rows else None
+                    previous_key = selected_key
+                    old_keys = keys_now()
+                    fallback = old_keys.index(previous_key) if previous_key in old_keys else 0
                     rows = parsed
-                    follow_focus()
-                    render(rows, cursor)
+                    view = build_view(rows, folded)
+                    follow_focus(previous_key, fallback)
+                    render(rows, view, selected_key, folded)
                     last_render = time.monotonic()
             elif time.monotonic() - last_render >= GIT_TTL:
-                render(rows, cursor)  # pick up branch changes
+                view = build_view(rows or [], folded)
+                render(rows, view, selected_key, folded)  # pick up branch changes
                 last_render = time.monotonic()
             # Its own clock: the agent list can change too often for the
             # branch above to come round. A stat, unless USAGE_TTL is up.
@@ -720,7 +875,7 @@ def main():
             usage_mtime = mtime_of(USAGE)
             if usage_mtime != usage_seen:
                 usage_seen = usage_mtime
-                render(rows, cursor)
+                render(rows, view, selected_key, folded)
             ready, _, _ = select.select([fd], [], [], 0.5)
             if ready:
                 key = read_key(fd)
@@ -728,15 +883,47 @@ def main():
                     return
                 if not rows:
                     continue
-                if key in ("j", "k"):
-                    cursor = (cursor + (1 if key == "j" else -1)) % len(rows)
-                    render(rows, cursor)
+                items = view[0]
+                keys = keys_now()
+                if key in ("j", "k") and items:
+                    index = keys.index(selected_key) if selected_key in keys else 0
+                    index = (index + (1 if key == "j" else -1)) % len(items)
+                    selected_key = keys[index]
+                    render(rows, view, selected_key, folded)
                 elif key in ("\r", "\n"):
-                    jump(rows[cursor])
+                    item = next((it for it in items if display_key(it) == selected_key), None)
+                    if item and item[0] == "repo":
+                        repo = item[2]
+                        inside = agents_in_repo(repo["path"], rows)
+                        target = inside[0] if inside else rows[item[1]]
+                        selected_key = ("row", row_key(target))
+                        jump(target)
+                        render(rows, view, selected_key, folded)
+                    elif item:
+                        jump(item[2])
+                elif key in (" ", "f"):
+                    item = next((it for it in items if display_key(it) == selected_key), None)
+                    if item and view[1].get(item[1]):
+                        parent_key = row_key(rows[item[1]])
+                        if parent_key in folded:
+                            folded.remove(parent_key)
+                        else:
+                            folded.add(parent_key)
+                        previous_key = selected_key
+                        view = build_view(rows, folded)
+                        keys = keys_now()
+                        if previous_key in keys:
+                            selected_key = previous_key
+                        elif ("row", parent_key) in keys:
+                            selected_key = ("row", parent_key)
+                        else:
+                            selected_key = keys[0] if keys else None
+                        render(rows, view, selected_key, folded)
                 elif key.isdigit() and 0 < int(key) <= len(rows):
-                    cursor = int(key) - 1
-                    jump(rows[cursor])
-                    render(rows, cursor)
+                    index = int(key) - 1
+                    selected_key = ("row", row_key(rows[index]))
+                    jump(rows[index])
+                    render(rows, view, selected_key, folded)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
         sys.stdout.write("\x1b[?25h\x1b[0m\n")

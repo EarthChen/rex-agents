@@ -33,6 +33,7 @@ A herdr-style agent list for [Rex](https://www.superlogical.com/rex). It puts a 
 - **Waiting agents stand out** with a gold bar, why they're waiting ("needs approval", "has a question", "needs a login") and the agent's own message. The count shows at the top of the panel and in its pane title.
 - **Names from the agent:** Claude Code's `/rename` name (read from the terminal title), falling back to the Rex session name.
 - **Git branch and state** for each agent's directory: changed files `●N`, ahead `↑N`, behind `↓N`, or `✓` when clean.
+- **Repositories under a folder:** when an agent works in a folder holding two or more first-level git checkouts (such as a feature folder of worktrees), each repository gets a row under that agent with the status of the agents working in it, its branch and ahead/behind state. `space` or `f` folds the rows. On by default; set `repository_rows = false` to turn them off.
 - **Follows you:** `▶` marks the agent in the focused pane, and the selection moves there when focus moves.
 - **Jump anywhere:** `1`–`9`, or `↑`/`↓` then `Enter`, focuses that agent's pane, in any session, tab or host.
 - **Remote hosts too:** each of your other Rex servers (`rex hosts`) gets its own section below a divider, with its agents and its other sessions, or "unreachable" when it doesn't answer. Jumping to a row opens that host's session. Another key opens a new session on a remote host. See [Remote hosts](#remote-hosts).
@@ -120,7 +121,8 @@ In the panel:
 | --- | --- |
 | `1`–`9` | Jump to that row: an agent's pane, or a remote session |
 | `↑` `↓` / `j` `k` | Move the selection |
-| `Enter` | Jump to the selected row |
+| `Enter` | Jump to the selected row; on a repository row, jump to the first agent working in it, else its folder's agent |
+| `Space` / `f` | Fold or unfold the selected agent's repository rows |
 | `q` | Close this tab's panel |
 
 In the switcher, `Esc` closes it.
@@ -134,6 +136,7 @@ In the switcher, `Esc` closes it.
 | `remote_key` | none | Key for `remote_session`. Without it, no key is bound. |
 | `remote_host` | first host | The host `remote_session` uses when not given one. |
 | `panel_columns` | `29` | Width of the panel, in columns. |
+| `repository_rows` | `true` | List the first-level git checkouts under an agent whose folder holds two or more. |
 | `side` | `right` | Side of each tab the panel opens on: `right` or `left`. |
 | `rex_bin` | found automatically | Path to the `rex` binary, if it isn't found. |
 | `orbit` | none | Path to a clone of [rex-orbit](https://github.com/benhid/rex-orbit), or a command as a list, to show its bots under the list. See [Orbit](#orbit). |
@@ -314,7 +317,7 @@ Claude Code sends plan limits on subscription plans; a window shows once Claude 
 ## Limitations
 
 - Panels are added to tabs on this machine's server only. For panels in a remote session's tabs, install rex-agents on that host too.
-- A remote agent's row has no git branch line, since git runs on this machine.
+- A remote agent's row has no git branch line or repository rows, since git and the folder scan run on this machine.
 - Remote rows update every 3 seconds instead of instantly. While a host is slow to answer, local updates wait too, for up to 8 seconds; then the host is skipped for 30.
 - A panel lives in one tab; Rex has no pane that spans tabs, so each tab gets its own.
 - Rex can't exempt a single pane from "Fade inactive panes".
