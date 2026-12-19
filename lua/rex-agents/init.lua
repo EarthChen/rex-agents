@@ -164,17 +164,17 @@ function M.setup(opts)
 
   rex.action{
     name        = "agents_waiting",
-    title       = "Go to Waiting Agent",
-    description = "Jump to the agent waiting on you, or pick one when several are.",
+    title       = "Go to Agent",
+    description = "Jump to the agent waiting on you, or pick any agent when several are.",
     run         = function(ctx, args)
-      local waiting = rex_json(opts, { "do", WAITING })
+      local agents = rex_json(opts, { "do", WAITING })
 
       -- The switcher is a pane on this machine, so on a remote host's session
-      -- it can't be shown: go to the first waiting agent instead.
+      -- it can't be shown: go to the first agent instead.
       local remote = remote_host(opts, ctx)
-      if remote and #waiting == 0 then return end
-      if #waiting == 1 or remote then
-        local a = waiting[1]
+      if remote and #agents == 0 then return end
+      if #agents == 1 or remote then
+        local a = agents[1]
         -- Through the CLI, which reaches either machine whichever session
         -- the action was started from.
         local argv = a.server and { "-S", a.server } or {}
@@ -185,13 +185,13 @@ function M.setup(opts)
       end
 
       local _, err = rex.session.new_layer{
-        bounds = { 0.3, 0.2, 0.4, math.min(0.15 + 0.07 * #waiting, 0.6) },
+        bounds = { 0.3, 0.2, 0.4, math.min(0.15 + 0.07 * #agents, 0.6) },
         focus  = true,
         layout = {
           block = {
             flavor  = SHELL,
             label   = PICKER_LABEL,
-            options = { command = { PANEL_BIN, "--pick", rex.json.encode(waiting) } },
+            options = { command = { PANEL_BIN, "--pick", rex.json.encode(agents) } },
           },
         },
       }

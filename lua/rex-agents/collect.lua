@@ -204,6 +204,15 @@ for _, name in ipairs{
   rex.on(name, mark)
 end
 
+-- Focus changes must reach the panels at once: a tab shown by a jump should
+-- not paint its old selection while waiting for the next coalesced write.
+rex.on("session_view_changed", function()
+  mark()
+  if owner() ~= TOKEN then return end
+  dirty = false
+  write_state(snapshot())
+end)
+
 rex.on("session_destroyed", function(ctx, ev) scan.forget(nil, ev.session_id) end)
 
 rex.on("window_created", function(ctx, ev)

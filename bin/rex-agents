@@ -138,6 +138,7 @@ if not SELF_SESSION and SELF_BLOCK:
     SELF_SESSION = (rex("whoami", "--json") or {}).get("session_id")
 
 
+
 def mtime_of(path):
     try:
         return os.stat(path).st_mtime_ns
@@ -150,6 +151,7 @@ def state_mtime():
 
 
 hosts = []  # remote hosts from the last read: label, reachable
+_my_window = None  # the tab this panel sits in, from the last state read
 
 
 def read_state():
@@ -160,7 +162,7 @@ def read_state():
     Each agent row's "here" is set when it's the agent in the focused pane of
     the tab this panel is in, which is the tab you're looking at when you see it.
     """
-    global hosts
+    global hosts, _my_window
     try:
         with open(STATE, encoding="utf-8") as f:
             state = json.load(f)
@@ -170,6 +172,7 @@ def read_state():
         return None
     hosts = list(state.get("hosts") or [])
     my_window = (state.get("panels") or {}).get(SELF_BLOCK)
+    _my_window = my_window
     for row in agents:
         row["here"] = bool(row.get("focused")) and row["window_id"] == my_window
         row["msg"] = row.get("msg") or ""  # Rex has already decoded it
@@ -205,6 +208,8 @@ def fit_width():
     Returns False while the pane sizes are still placeholders."""
     if not (SELF_BLOCK and SELF_SESSION):
         return True
+    if sized and os.get_terminal_size().columns == PANEL_COLUMNS:
+        return True
     view = rex("session", "inspect", SELF_SESSION, "--json") or {}
     for window in view.get("windows", []):
         for layer in window.get("layers", []):
@@ -235,16 +240,38 @@ def fit_width():
             share = (node.get("rect") or [0, 0, 0])[2]
             if not (size.get("columns") and share):
                 return False
-            total = size["columns"] / share  # the whole tab, in columns
+            # The whole tab, in columns. With one neighbouring pane, the
+            # panel, the neighbour and the two gap/border cells sum to it;
+            # this stays exact even when a hidden tab's ratio is stale.
+            nested = "split" in (after if left else before)
+            terminal = os.get_terminal_size().columns
             current = split.get("ratio", 0.5)
-            if sized:
-                # This pane's real width is known: correct by the miss, which
-                # also covers the columns that padding between panes takes.
-                miss = PANEL_COLUMNS - os.get_terminal_size().columns
+            if sized and not nested:
+                total = terminal + size["columns"] + 2
+                target_share = (PANEL_COLUMNS + 2) / total
+                ratio = target_share if left else 1 - target_share
+            elif not nested:
+                # Hidden panes report a placeholder 80 columns. Use the
+                # size the app asked for this pane, if it has one, plus the
+                # neighbour and the gap, to get the tab's real width.
+                own = rex("block", "call", "-s", SELF_SESSION, "-b", SELF_BLOCK, "size") or {}
+                desired = [d.get("columns") for d in own.get("desired") or []
+                           if d.get("columns")]
+                panel_cols = desired[-1] if desired else PANEL_COLUMNS
+                total = panel_cols + size["columns"] + 2
+                target_share = (PANEL_COLUMNS + 2) / total
+                ratio = target_share if left else 1 - target_share
             else:
-                width = current * total if left else (1 - current) * total
-                miss = PANEL_COLUMNS - width
-            ratio = current + miss / total if left else current - miss / total
+                total = size["columns"] / share
+                if sized:
+                    # This pane's real width is known: correct by the miss,
+                    # which also covers the padding between panes.
+                    miss = PANEL_COLUMNS - terminal
+                else:
+                    width = current * total if left else (1 - current) * total
+                    miss = PANEL_COLUMNS + 2 - width
+                ratio = current + miss / total if left else current - miss / total
+            miss = abs(ratio - current) * total
             low, high = (0.05, 0.7) if left else (0.3, 0.98)
             # The collector usually got it right already; only fix a real miss.
             if total > PANEL_COLUMNS and abs(miss) >= 1 and low < ratio < high:
@@ -266,20 +293,54 @@ def app_clients():
     return [c["client_id"] for c in showing or apps]
 
 
+def hint_jump(block_id):
+    """Tell the target tab's panel which row to highlight before focus moves,
+    so the app never shows that panel's old selection for a frame."""
+    path = STATE + ".jump"
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump({"block_id": block_id, "at": time.time()}, f)
+        os.rename(tmp, path)
+    except OSError:
+        pass
+
+
 def jump(row):
     # An app shows every host's sessions, so it selects a remote one by its ID too.
     args = [f"session_id={row['session_id']}"]
     if row.get("window_id"):
         args.append(f"window_id={row['window_id']}")
     clients = [os.environ["REX_CLIENT"]] if os.environ.get("REX_CLIENT") else app_clients()
-    # All at once, without waiting: an app that isn't connected to the row's
-    # host takes seconds to fail, and the others shouldn't wait for it.
     commands = [["rex", "-C", client, "do", "session.select", *args] for client in clients]
+    focus = None
     if row.get("block_id"):
         server = ["-S", row["server"]] if row.get("server") else []
-        commands.append(["rex", *server, "focus", "-s", row["session_id"], row["block_id"]])
-    procs = [subprocess.Popen(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for c in commands]
-    threading.Thread(target=lambda: [p.wait() for p in procs], daemon=True).start()
+        focus = ["rex", *server, "focus", "-s", row["session_id"], row["block_id"]]
+        hint_jump(row["block_id"])
+
+    def run():
+        # Focus first: it also makes that block's window active, so the app
+        # switches to the target tab with the target already focused. Running
+        # session.select alongside it races and briefly shows the tab's old
+        # focused row before the focus lands.
+        if focus:
+            try:
+                # Give the target panel time to read the hint and repaint
+                # before focus makes the app switch to it.
+                time.sleep(0.04)
+                subprocess.run(focus, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        # The app selects can run together: one that isn't connected to the
+        # row's host takes seconds to fail and shouldn't hold up the others.
+        procs = [subprocess.Popen(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for c in commands]
+        for p in procs:
+            p.wait()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
 
 
 HOST_ICON = "⇄"  # marks a remote host's divider
@@ -568,7 +629,8 @@ def refresh_usage():
                     claude_limits.append({"label": label, "pct": w.get("used_percentage", 0), "resets_at": w["resets_at"]})
         except (OSError, ValueError, AttributeError):
             claude_limits = None  # not set up
-        providers.append({"app": "claude-code", "limits": claude_limits, "tokens": cache["claude"]})
+        if any(cache["claude"].values()) or claude_limits:
+            providers.append({"app": "claude-code", "limits": claude_limits, "tokens": cache["claude"]})
 
         codex_limits = []
         for w in ((cache.get("codex_limits") or {}).get("primary"), (cache.get("codex_limits") or {}).get("secondary")):
@@ -696,7 +758,8 @@ def render(rows, view, selected_key, folded):
         header = badge + hint
     else:
         header = f"{HINT} 1-9 jump · ↑↓ · q\x1b[0m" if width >= 20 else ""
-    out = ["\x1b[H\x1b[2J" + header, ""]
+    out = [header, ""]
+
     if rows is None:
         out.append(f"{DETAIL}  loading…\x1b[0m")
     elif not any(not r.get("server") for r in rows):
@@ -764,18 +827,22 @@ def render(rows, view, selected_key, folded):
         out.extend([""] * max(height - len(out) - len(usage), 1))
         out.extend(usage)
     set_title(rows)
-    sys.stdout.write("\n".join(out))
-    sys.stdout.flush()
+    paint(out)
 
 
 # Arrow keys arrive as escape sequences, in either cursor-key mode.
 ARROWS = {"\x1b[A": "k", "\x1bOA": "k", "\x1b[B": "j", "\x1bOB": "j"}
 
+def paint(lines):
+    """Draw lines from the top without clearing the screen, so a redraw does not flash."""
+    body = "\x1b[H" + "\n".join(line + "\x1b[K" for line in lines) + "\x1b[J"
+    sys.stdout.write("\x1b[?2026h" + body + "\x1b[?2026l")
+    sys.stdout.flush()
 
-def read_key(fd):
-    """One keypress, with up/down arrows mapped to k/j."""
-    key = os.read(fd, 8).decode(errors="ignore")  # a whole escape sequence arrives at once
-    return ARROWS.get(key, key[:1])
+
+def read_event(fd):
+    """One keypress: ("key", raw input)."""
+    return ("key", os.read(fd, 8).decode(errors="ignore"))
 
 
 def main():
@@ -787,6 +854,10 @@ def main():
     rows, selected_key, seen, last_render, usage_seen = None, None, None, 0.0, None
     folded = set()  # agent row keys whose repository rows are folded
     view = build_view([], folded)
+    here = None  # block of the agent in the focused pane, last time we looked
+    pending_key = None  # selection just made by a key, awaiting state
+    pending_until = 0.0
+    last_hint = None
 
     resized_at = None  # when the pane last changed size, until the width is checked
     width_retry_at = None  # when to check the width again while its size is a placeholder
@@ -802,20 +873,84 @@ def main():
         width_retries = retries - 1
         width_retry_at = time.monotonic() + RESIZE_SETTLE
 
+    resizing = False
+    last_focus_sync = 0.0
+
+    def apply_jump_hint():
+        nonlocal selected_key, pending_key, pending_until, last_hint
+        try:
+            with open(STATE + ".jump") as f:
+                hint = json.load(f)
+        except (OSError, ValueError):
+            return
+        mark = (hint.get("block_id"), hint.get("at"))
+        if mark == last_hint:
+            return
+        last_hint = mark
+        block = hint.get("block_id")
+        if not block or time.time() - (hint.get("at") or 0) > 1.0:
+            return
+        row = next((r for r in rows or [] if r.get("block_id") == block), None)
+        if not row or row.get("window_id") != _my_window:
+            return
+        target = ("row", row_key(row))
+        if target not in keys_now():
+            return
+        selected_key = target
+        pending_key = target
+        pending_until = time.monotonic() + 0.5
+        render(rows, view, selected_key, folded)
+
+    def sync_focus_selection():
+        """Follow the server's focused block now, without waiting for the
+        collector's state file, so a tab shown by a jump starts on its
+        focused row rather than on the previous selection."""
+        nonlocal selected_key, here, pending_key, pending_until
+        if not rows or not (SELF_SESSION and SELF_BLOCK):
+            return
+        view_now = rex("session", "inspect", SELF_SESSION, "--json") or {}
+        focused = None
+        for window in view_now.get("windows", []):
+            blocks = [b for layer in window.get("layers", [])
+                      for b in layer.get("blocks", [])]
+            if any(b.get("block_id") == SELF_BLOCK for b in blocks):
+                focused = window.get("focused_block_id")
+                break
+        if not focused or focused == here:
+            return
+        key = ("row", focused)
+        if key in keys_now():
+            selected_key = key
+            pending_key = key
+            pending_until = time.monotonic() + 0.5
+        here = focused
+
     def on_resize(*_):
         global sized
-        nonlocal resized_at
+        nonlocal resized_at, resizing, last_focus_sync
         sized = True
         resized_at = time.monotonic()
-        render(rows, view, selected_key, folded)
+        if resizing:
+            return
+        resizing = True
+        try:
+            # A tab that was hidden opens with a stale ratio: correct it
+            # before the first frame, so the layout does not jump later.
+            check_width()
+            now = time.monotonic()
+            if now - last_focus_sync >= 0.05:
+                last_focus_sync = now
+                sync_focus_selection()
+            render(rows, view, selected_key, folded)
+        finally:
+            resizing = False
 
     signal.signal(signal.SIGWINCH, on_resize)
     # Draw straight away (at EXPECTED_COLUMNS until the real size arrives),
     # then check the width, which takes a few rex calls.
+    seen = state_mtime()
     rows = read_state()
     view = build_view(rows or [], folded)
-    seen = state_mtime()
-    here = None  # block of the agent in the focused pane, last time we looked
 
     def keys_now():
         return [display_key(item) for item in view[0]]
@@ -823,11 +958,24 @@ def main():
     def follow_focus(previous_key, fallback_index=0):
         """Move the selection to the focused agent when focus has moved, and
         otherwise keep it on the same row as the list is re-sorted."""
-        nonlocal selected_key, here
+        nonlocal selected_key, here, pending_key, pending_until
         now_here = next((row_key(r) for r in rows or [] if r["here"]), None)
+        keys = keys_now()
+        if pending_key and pending_key in keys:
+            if now_here and ("row", now_here) == pending_key:
+                target, pending_key = pending_key, None
+                here, selected_key = now_here, target
+                return
+            if now_here and now_here != here:
+                pending_key = None
+            elif time.monotonic() < pending_until:
+                here = now_here
+                selected_key = pending_key
+                return
+            else:
+                pending_key = None
         target = ("row", now_here) if now_here and now_here != here else previous_key
         here = now_here
-        keys = keys_now()
         if target in keys:
             selected_key = target
         elif target and target[0] == "repo" and ("row", target[1]) in keys:
@@ -841,8 +989,13 @@ def main():
     render(rows, view, selected_key, folded)
     last_render = time.monotonic()
     check_width()
+    if not sized:
+        # The first fit ran before the app settled the tab's pane sizes;
+        # check once more after a short settle to refine the ratio.
+        resized_at = time.monotonic()
     try:
         while True:
+            apply_jump_hint()
             mtime = state_mtime()
             if mtime != seen:
                 seen = mtime
@@ -876,9 +1029,10 @@ def main():
             if usage_mtime != usage_seen:
                 usage_seen = usage_mtime
                 render(rows, view, selected_key, folded)
-            ready, _, _ = select.select([fd], [], [], 0.5)
+            ready, _, _ = select.select([fd], [], [], 0.01)
             if ready:
-                key = read_key(fd)
+                event = read_event(fd)
+                key = ARROWS.get(event[1], event[1][:1])
                 if key == "q":
                     return
                 if not rows:
@@ -886,6 +1040,7 @@ def main():
                 items = view[0]
                 keys = keys_now()
                 if key in ("j", "k") and items:
+                    pending_key = None
                     index = keys.index(selected_key) if selected_key in keys else 0
                     index = (index + (1 if key == "j" else -1)) % len(items)
                     selected_key = keys[index]
@@ -897,11 +1052,16 @@ def main():
                         inside = agents_in_repo(repo["path"], rows)
                         target = inside[0] if inside else rows[item[1]]
                         selected_key = ("row", row_key(target))
+                        pending_key = selected_key
+                        pending_until = time.monotonic() + 0.5
                         jump(target)
                         render(rows, view, selected_key, folded)
                     elif item:
+                        pending_key = selected_key
+                        pending_until = time.monotonic() + 0.5
                         jump(item[2])
                 elif key in (" ", "f"):
+                    pending_key = None
                     item = next((it for it in items if display_key(it) == selected_key), None)
                     if item and view[1].get(item[1]):
                         parent_key = row_key(rows[item[1]])
@@ -920,8 +1080,11 @@ def main():
                             selected_key = keys[0] if keys else None
                         render(rows, view, selected_key, folded)
                 elif key.isdigit() and 0 < int(key) <= len(rows):
+                    pending_key = None
                     index = int(key) - 1
                     selected_key = ("row", row_key(rows[index]))
+                    pending_key = selected_key
+                    pending_until = time.monotonic() + 0.5
                     jump(rows[index])
                     render(rows, view, selected_key, folded)
     finally:
@@ -929,33 +1092,57 @@ def main():
         sys.stdout.write("\x1b[?25h\x1b[0m\n")
 
 
+def fuzzy_match(token, text):
+    """True when the letters of token appear in text in order, as fzf matches."""
+    it = iter(text.lower())
+    return all(ch in it for ch in token.lower())
+
+
 def pick(rows):
     """The switcher: jump to one of rows, then exit (which closes its pane)."""
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
     tty.setcbreak(fd)
-    sys.stdout.write("\x1b]2;Waiting for you\x07\x1b[?25l")
-    cursor = 0
+    sys.stdout.write("\x1b]2;Agents\x07\x1b[?25l")
+    cursor, query = 0, ""
+
+    def haystack(row):
+        return " ".join(str(x) for x in (agent_name(row), row.get("session") or "",
+                                         row.get("app") or "", row.get("server") or "",
+                                         row.get("title") or ""))
+
+    def visible():
+        tokens = query.split()
+        return [r for r in rows if all(fuzzy_match(t, haystack(r)) for t in tokens)]
 
     def draw():
         width = os.get_terminal_size().columns
-        out = ["\x1b[H\x1b[2J"]
+        out = [""]
         if not rows:
-            out.append(f"{DETAIL}  No agents are waiting for you.\x1b[0m")
+            out.append(f"{DETAIL}  No agents are reporting status.\x1b[0m")
         else:
-            out.append(f"{HINT} 1-9 jump · ↑↓ enter · esc\x1b[0m")
-            out.append("")
-        for i, row in enumerate(rows):
+            out.append(f"{HINT} 1-9 jump · ↑↓ enter · esc · type to filter\x1b[0m")
+            out.append(f"{HINT} > {NAME}{query}\x1b[0m" if query else "")
+        shown = visible()
+        if rows and not shown:
+            out.append(f"{DETAIL}  no match\x1b[0m")
+        for i, row in enumerate(shown):
             key = str(i + 1) if i < 9 else " "
-            name = agent_name(row)[: max(width - 7, 0)]  # WAITING_DOT takes two columns
-            line = f"{key} {WAITING_DOT} {plain(agent_icon(row['app']))} {name}".ljust(width - 1)
-            out.append(f"{WAITING_BAR_SELECTED if i == cursor else WAITING_BAR}{line}\x1b[0m")
-            reason = WAITING_LABEL.get(row.get("kind"), "needs input")
-            if row.get("msg"):
-                reason = f"{reason}: {row['msg']}"
-            out.append(f"{WAITING_TEXT}    {reason[: max(width - 4, 0)]}\x1b[0m")
-        sys.stdout.write("\n".join(out))
-        sys.stdout.flush()
+            name = agent_name(row)[: max(width - 7, 0)]
+            waiting = row.get("state") == "blocked"
+            icon = ICON.get(row.get("state"), UNKNOWN_ICON)
+            line = f"{key} {icon} {plain(agent_icon(row['app']))} {name}".ljust(width - 1)
+            if waiting:
+                out.append(f"{WAITING_BAR_SELECTED if i == cursor else WAITING_BAR}{line}\x1b[0m")
+                reason = WAITING_LABEL.get(row.get("kind"), "needs input")
+                if row.get("msg"):
+                    reason = f"{reason}: {row['msg']}"
+                out.append(f"{WAITING_TEXT}    {reason[: max(width - 4, 0)]}\x1b[0m")
+            elif i == cursor:
+                out.append(f"{SELECTED_BAR}{line}\x1b[0m")
+            else:
+                out.append(f"{key} {icon} {agent_icon(row['app'])} {NAME}{name}\x1b[0m")
+        paint(out)
 
     signal.signal(signal.SIGWINCH, lambda *_: draw())
     draw()
@@ -965,18 +1152,45 @@ def pick(rows):
             select.select([fd], [], [], 1.5)
             return
         while True:
-            key = read_key(fd)
-            if key in ("q", "\x1b"):
-                return
-            if key in ("j", "k"):
-                cursor = (cursor + (1 if key == "j" else -1)) % len(rows)
+            event = read_event(fd)
+            shown = visible()
+            raw = event[1]
+            cursor = max(0, min(cursor, len(shown) - 1))
+            if raw in ("\x1b[A", "\x1bOA"):  # up
+                cursor = (cursor - 1) % max(len(shown), 1)
                 draw()
-            elif key in ("\r", "\n"):
-                jump(rows[cursor])
-                return
-            elif key.isdigit() and 0 < int(key) <= len(rows):
-                jump(rows[int(key) - 1])
-                return
+            elif raw in ("\x1b[B", "\x1bOB"):  # down
+                cursor = (cursor + 1) % max(len(shown), 1)
+                draw()
+            elif raw == "\x1b":
+                if query:
+                    query, cursor = "", 0
+                    draw()
+                else:
+                    return
+            elif raw in ("\r", "\n"):
+                if shown:
+                    thread = jump(shown[cursor])
+                    if thread:
+                        thread.join()
+                    return
+            elif raw in ("\x7f", "\x08"):
+                if query:
+                    query, cursor = query[:-1], 0
+                    draw()
+            elif raw == "\x15":  # ctrl-u
+                query, cursor = "", 0
+                draw()
+            elif raw.isdigit() and not query:
+                n = int(raw)
+                if 0 < n <= len(shown):
+                    thread = jump(shown[n - 1])
+                    if thread:
+                        thread.join()
+                    return
+            elif raw and raw.isprintable():
+                query, cursor = query + raw, 0
+                draw()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
