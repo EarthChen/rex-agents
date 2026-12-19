@@ -698,31 +698,56 @@ def main():
         sys.stdout.write("\x1b[?25h\x1b[0m\n")
 
 
+def fuzzy_match(token, text):
+    """True when the letters of token appear in text in order, as fzf matches."""
+    it = iter(text.lower())
+    return all(ch in it for ch in token.lower())
+
+
 def pick(rows):
     """The switcher: jump to one of rows, then exit (which closes its pane)."""
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
     tty.setcbreak(fd)
-    sys.stdout.write("\x1b]2;Waiting for you\x07\x1b[?25l")
-    cursor = 0
+    sys.stdout.write("\x1b]2;Agents\x07\x1b[?25l")
+    cursor, query = 0, ""
+
+    def haystack(row):
+        return " ".join(str(x) for x in (agent_name(row), row.get("session") or "",
+                                         row.get("app") or "", row.get("server") or "",
+                                         row.get("title") or ""))
+
+    def visible():
+        tokens = query.split()
+        return [r for r in rows if all(fuzzy_match(t, haystack(r)) for t in tokens)]
 
     def draw():
         width = os.get_terminal_size().columns
         out = ["\x1b[H\x1b[2J"]
         if not rows:
-            out.append(f"{DETAIL}  No agents are waiting for you.\x1b[0m")
+            out.append(f"{DETAIL}  No agents are reporting status.\x1b[0m")
         else:
-            out.append(f"{HINT} 1-9 jump · ↑↓ enter · esc\x1b[0m")
-            out.append("")
-        for i, row in enumerate(rows):
+            out.append(f"{HINT} 1-9 jump · ↑↓ enter · esc · type to filter\x1b[0m")
+            out.append(f"{HINT} > {NAME}{query}\x1b[0m" if query else "")
+        shown = visible()
+        if rows and not shown:
+            out.append(f"{DETAIL}  no match\x1b[0m")
+        for i, row in enumerate(shown):
             key = str(i + 1) if i < 9 else " "
-            name = agent_name(row)[: max(width - 7, 0)]  # WAITING_DOT takes two columns
-            line = f"{key} {WAITING_DOT} {plain(agent_icon(row['app']))} {name}".ljust(width - 1)
-            out.append(f"{WAITING_BAR_SELECTED if i == cursor else WAITING_BAR}{line}\x1b[0m")
-            reason = WAITING_LABEL.get(row.get("kind"), "needs input")
-            if row.get("msg"):
-                reason = f"{reason}: {row['msg']}"
-            out.append(f"{WAITING_TEXT}    {reason[: max(width - 4, 0)]}\x1b[0m")
+            name = agent_name(row)[: max(width - 7, 0)]
+            waiting = row.get("state") == "blocked"
+            icon = ICON.get(row.get("state"), UNKNOWN_ICON)
+            line = f"{key} {icon} {plain(agent_icon(row['app']))} {name}".ljust(width - 1)
+            if waiting:
+                out.append(f"{WAITING_BAR_SELECTED if i == cursor else WAITING_BAR}{line}\x1b[0m")
+                reason = WAITING_LABEL.get(row.get("kind"), "needs input")
+                if row.get("msg"):
+                    reason = f"{reason}: {row['msg']}"
+                out.append(f"{WAITING_TEXT}    {reason[: max(width - 4, 0)]}\x1b[0m")
+            elif i == cursor:
+                out.append(f"{SELECTED_BAR}{line}\x1b[0m")
+            else:
+                out.append(f"{key} {icon} {agent_icon(row['app'])} {NAME}{name}\x1b[0m")
         sys.stdout.write("\n".join(out))
         sys.stdout.flush()
 
@@ -734,18 +759,40 @@ def pick(rows):
             select.select([fd], [], [], 1.5)
             return
         while True:
-            key = read_key(fd)
-            if key in ("q", "\x1b"):
-                return
-            if key in ("j", "k"):
-                cursor = (cursor + (1 if key == "j" else -1)) % len(rows)
+            raw = os.read(fd, 8).decode(errors="ignore")
+            shown = visible()
+            cursor = max(0, min(cursor, len(shown) - 1))
+            if raw in ("\x1b[A", "\x1bOA"):  # up
+                cursor = (cursor - 1) % max(len(shown), 1)
                 draw()
-            elif key in ("\r", "\n"):
-                jump(rows[cursor])
-                return
-            elif key.isdigit() and 0 < int(key) <= len(rows):
-                jump(rows[int(key) - 1])
-                return
+            elif raw in ("\x1b[B", "\x1bOB"):  # down
+                cursor = (cursor + 1) % max(len(shown), 1)
+                draw()
+            elif raw == "\x1b":
+                if query:
+                    query, cursor = "", 0
+                    draw()
+                else:
+                    return
+            elif raw in ("\r", "\n"):
+                if shown:
+                    jump(shown[cursor])
+                    return
+            elif raw in ("\x7f", "\x08"):
+                if query:
+                    query, cursor = query[:-1], 0
+                    draw()
+            elif raw == "\x15":  # ctrl-u
+                query, cursor = "", 0
+                draw()
+            elif raw.isdigit() and not query:
+                n = int(raw)
+                if 0 < n <= len(shown):
+                    jump(shown[n - 1])
+                    return
+            elif raw and raw.isprintable():
+                query, cursor = query + raw, 0
+                draw()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
