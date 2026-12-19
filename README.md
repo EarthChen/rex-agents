@@ -134,6 +134,7 @@ In the switcher, `Esc` closes it.
 | `remote_key` | none | Key for `remote_session`. Without it, no key is bound. |
 | `remote_host` | first host | The host `remote_session` uses when not given one. |
 | `panel_columns` | `29` | Width of the panel, in columns. |
+| `side` | `right` | Side of each tab the panel opens on: `right` or `left`. |
 | `rex_bin` | found automatically | Path to the `rex` binary, if it isn't found. |
 | `orbit` | none | Path to a clone of [rex-orbit](https://github.com/benhid/rex-orbit), or a command as a list, to show its bots under the list. See [Orbit](#orbit). |
 | `orbit_height` | `0.3` | The orbit pane's share of the column's height. |

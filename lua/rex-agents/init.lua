@@ -1,8 +1,8 @@
 -- rex-agents: a herdr-style agent list for Rex.
 --
 -- Adds three actions:
---   agents_panel    Toggle an "agents" pane on the right of every tab, one row
---                   per coding agent across all sessions and remote hosts.
+--   agents_panel    Toggle an "agents" pane on the left or right of every tab,
+--                   one row per coding agent across all sessions and remote hosts.
 --   agents_waiting  Go to an agent that's waiting on you: straight there when
 --                   there's one, otherwise a small floating switcher.
 --   remote_session  Open a new session on a remote host (rex hosts) and go there.
@@ -104,11 +104,15 @@ end
 function M.setup(opts)
   opts = opts or {}
   local columns = opts.panel_columns or 29
+  local side = opts.side or "right"
+  if side ~= "left" and side ~= "right" then
+    error("rex-agents: side must be \"left\" or \"right\"", 0)
+  end
 
   rex.action{
     name        = "agents_panel",
     title       = "Toggle Agents Panel",
-    description = "Show or hide the agent list on the right of every tab.",
+    description = "Show or hide the agent list on the left or right of every tab.",
     run         = function(ctx, args)
       -- On a remote host's session, toggle that host's own panels, which
       -- need rex-agents installed there.
@@ -145,7 +149,8 @@ function M.setup(opts)
       end
 
       local rex_bin = find_rex(opts.rex_bin)
-      local argv = { rex_bin, "do", "--all", COLLECTOR, "panel=" .. PANEL_BIN, "columns=" .. columns, "rex=" .. rex_bin }
+      local argv = { rex_bin, "do", "--all", COLLECTOR, "panel=" .. PANEL_BIN, "columns=" .. columns,
+                     "side=" .. side, "rex=" .. rex_bin }
       local orbit = orbit_command(opts)
       if orbit then
         argv[#argv + 1] = "orbit=" .. rex.json.encode(orbit)

@@ -1,9 +1,9 @@
 -- rex-agents collector. The agents_panel action runs one copy with:
 --
 --   rex do --all collect.lua panel=<path to bin/rex-agents> columns=<width> rex=<path to rex>
---     [orbit=<rex-orbit command as JSON> orbit_height=<share of the panel's height>]
+--     [side=left|right] [orbit=<rex-orbit command as JSON> orbit_height=<share of the panel's height>]
 --
--- Keeps an "agents" pane on the right edge of every tab, including tabs
+-- Keeps an "agents" pane on the left or right edge of every tab, including tabs
 -- created later, and writes every pane whose program reports status to
 -- STATE as JSON whenever something changes. bin/rex-agents, which runs in
 -- each of those panes, only reads that file.
@@ -21,6 +21,7 @@ local REMOTE = DIR .. "/remote.lua"
 local PANEL_LABEL = scan.PANEL_LABEL
 local PANEL_COMMAND = rex.args.panel
 local PANEL_COLUMNS = tonumber(rex.args.columns) or 29
+local SIDE = rex.args.side == "left" and "left" or "right"
 local REX = rex.args.rex or "rex"
 local ORBIT_LABEL = "agents-orbit"
 -- rex do decodes a JSON value given as key=value, so orbit arrives as a table.
@@ -91,7 +92,7 @@ local function add_panel(sid, window)
   if has_panel(window) then return end
   for _, layer in ipairs(window.layers) do
     if layer.kind == "tiled" and layer.layout then
-      -- Anchor on the layout's root so the panel spans the full right edge.
+      -- Anchor on the layout's root so the panel spans the full edge of the tab.
       -- With the app's "balance splits on creation" on, the app overrides this
       -- ratio, and rex-agents corrects the width once it starts.
       local root = layer.layout.split and layer.layout.split.split_id or layer.layout.block_id
@@ -119,12 +120,14 @@ local function add_panel(sid, window)
           },
         }
       end
+      local ratio = panel_ratio(sid, layer.layout)
+      if SIDE == "left" then ratio = 1 - ratio end -- ratio is the before side's share
       local _, err = rex.session.new_split{
         session_id = sid,
         anchor_id  = root,
         direction  = "horizontal",
-        side       = "after",
-        ratio      = panel_ratio(sid, layer.layout),
+        side       = SIDE == "left" and "before" or "after",
+        ratio      = ratio,
         focus      = false,
         layout     = layout,
       }
