@@ -165,8 +165,30 @@ function M.setup(opts)
   rex.action{
     name        = "agents_waiting",
     title       = "Go to Agent",
-    description = "Jump to the agent waiting on you, or pick any agent when several are.",
+    description = "Jump to the agent waiting on you, or pick any agent; press again to close the switcher.",
     run         = function(ctx, args)
+      -- Like agents_panel, a second press closes what the first one opened.
+      local pickers = {}
+      for _, s in ipairs(rex_json(opts, { "ls", "--json" }).sessions or {}) do
+        local view = rex_json(opts, { "session", "inspect", s.session_id, "--json" })
+        for _, w in ipairs(view.windows or {}) do
+          for _, layer in ipairs(w.layers or {}) do
+            for _, b in ipairs(layer.blocks or {}) do
+              if b.label == PICKER_LABEL then
+                pickers[#pickers + 1] = { session_id = s.session_id, layer_id = layer.layer_id }
+              end
+            end
+          end
+        end
+      end
+      if #pickers > 0 then
+        for _, p in ipairs(pickers) do
+          local payload = rex.json.encode({ session_id = p.session_id, layer_id = p.layer_id })
+          pcall(run_rex, opts, { "api", "call", "-s", p.session_id, "session.close_layer", payload })
+        end
+        return
+      end
+
       local agents = rex_json(opts, { "do", WAITING })
 
       -- The switcher is a pane on this machine, so on a remote host's session

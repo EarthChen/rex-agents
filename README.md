@@ -125,7 +125,7 @@ In the panel:
 | `Space` / `f` | Fold or unfold the selected agent's repository rows |
 | `q` | Close this tab's panel |
 
-In the switcher, `Esc` closes it.
+In the switcher, `Esc` closes it. Pressing the waiting key again closes it too.
 
 ## Options
 
