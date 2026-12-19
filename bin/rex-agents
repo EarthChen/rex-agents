@@ -433,7 +433,8 @@ def refresh_usage():
                     claude_limits.append({"label": label, "pct": w.get("used_percentage", 0), "resets_at": w["resets_at"]})
         except (OSError, ValueError, AttributeError):
             claude_limits = None  # not set up
-        providers.append({"app": "claude-code", "limits": claude_limits, "tokens": cache["claude"]})
+        if any(cache["claude"].values()) or claude_limits:
+            providers.append({"app": "claude-code", "limits": claude_limits, "tokens": cache["claude"]})
 
         codex_limits = []
         for w in ((cache.get("codex_limits") or {}).get("primary"), (cache.get("codex_limits") or {}).get("secondary")):
