@@ -101,6 +101,43 @@ local function remote_host(opts, ctx)
   return type(ctx.server) == "string" and ctx.server ~= "" and ctx.server or nil
 end
 
+-- The tab an action was started in, and its session, or nil when the action
+-- runs without one (rex do agents_panel from the CLI).
+local function current_tab(opts, ctx)
+  local sid = ctx and ctx.session_id
+  if not sid then return nil end
+  local view = rex_json(opts, { "session", "inspect", sid, "--json" })
+  local windows = view.windows or {}
+  for _, w in ipairs(windows) do
+    if ctx.window_id and w.window_id == ctx.window_id then return sid, w end
+    for _, layer in ipairs(w.layers or {}) do
+      for _, b in ipairs(layer.blocks or {}) do
+        if b.block_id == ctx.block_id then return sid, w end
+      end
+    end
+  end
+  for _, w in ipairs(windows) do
+    if w.window_id == view.active_window_id then return sid, w end
+  end
+  return sid, nil
+end
+
+-- Starts a collector, which adds a panel to every tab without one, or only to
+-- the tab named by extra (session=<id>, window=<id>).
+local function start_collector(opts, columns, side, repository_rows, extra)
+  local rex_bin = find_rex(opts.rex_bin)
+  local argv = { rex_bin, "do", "--all", COLLECTOR, "panel=" .. PANEL_BIN, "columns=" .. columns,
+                 "side=" .. side, "repos=" .. (repository_rows and "1" or "0"), "rex=" .. rex_bin }
+  local orbit = orbit_command(opts)
+  if orbit then
+    argv[#argv + 1] = "orbit=" .. rex.json.encode(orbit)
+    argv[#argv + 1] = "orbit_height=" .. (opts.orbit_height or 0.3)
+  end
+  for _, a in ipairs(extra or {}) do argv[#argv + 1] = a end
+  local _, err = rex.exec.start(argv, { detach = true, stdout = false, stderr = false })
+  if err ~= nil then error(err, 0) end
+end
+
 function M.setup(opts)
   opts = opts or {}
   local columns = opts.panel_columns or 29
@@ -113,7 +150,7 @@ function M.setup(opts)
   rex.action{
     name        = "agents_panel",
     title       = "Toggle Agents Panel",
-    description = "Show or hide the agent list on the left or right of every tab.",
+    description = "Show or hide the agent list in the current tab, or in every tab from the CLI.",
     run         = function(ctx, args)
       -- On a remote host's session, toggle that host's own panels, which
       -- need rex-agents installed there.
@@ -126,9 +163,29 @@ function M.setup(opts)
         return
       end
 
-      -- Through the CLI: an action sees only the layouts of sessions it's
-      -- attached to, and a panel left in another session would keep the
-      -- collector running.
+      -- In a tab: toggle that tab's own panel, so other tabs keep theirs.
+      local sid, win = current_tab(opts, ctx)
+      if sid and win then
+        local panels = {}
+        for _, layer in ipairs(win.layers or {}) do
+          for _, b in ipairs(layer.blocks or {}) do
+            if b.label == PANEL_LABEL or b.label == ORBIT_LABEL then
+              panels[#panels + 1] = b.block_id
+            end
+          end
+        end
+        if #panels > 0 then
+          -- The collector exits on its own once the last panel is gone.
+          for _, bid in ipairs(panels) do pcall(run_rex, opts, { "block", "close", "-s", sid, bid }) end
+          return
+        end
+        start_collector(opts, columns, side, repository_rows,
+                        { "session=" .. sid, "window=" .. win.window_id })
+        return
+      end
+
+      -- No tab (rex do agents_panel): toggle every tab. Through the CLI, since
+      -- an action sees only the layouts of sessions it's attached to.
       local panels = {}
       for _, s in ipairs(rex_json(opts, { "ls", "--json" }).sessions or {}) do
         local view = rex_json(opts, { "session", "inspect", s.session_id, "--json" })
@@ -144,21 +201,11 @@ function M.setup(opts)
       end
 
       if #panels > 0 then
-        -- The collector exits on its own once the last panel is gone.
         for _, p in ipairs(panels) do pcall(run_rex, opts, { "block", "close", "-s", p.session_id, p.block_id }) end
         return
       end
 
-      local rex_bin = find_rex(opts.rex_bin)
-      local argv = { rex_bin, "do", "--all", COLLECTOR, "panel=" .. PANEL_BIN, "columns=" .. columns,
-                     "side=" .. side, "repos=" .. (repository_rows and "1" or "0"), "rex=" .. rex_bin }
-      local orbit = orbit_command(opts)
-      if orbit then
-        argv[#argv + 1] = "orbit=" .. rex.json.encode(orbit)
-        argv[#argv + 1] = "orbit_height=" .. (opts.orbit_height or 0.3)
-      end
-      local _, err2 = rex.exec.start(argv, { detach = true, stdout = false, stderr = false })
-      if err2 ~= nil then error(err2, 0) end
+      start_collector(opts, columns, side, repository_rows)
     end,
   }
 

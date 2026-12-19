@@ -1,6 +1,6 @@
 # rex-agents
 
-A herdr-style agent list for [Rex](https://www.superlogical.com/rex). It puts a narrow panel on the right of every tab with one row per coding agent across all your sessions and remote hosts, and adds a key that jumps to whichever agent is waiting on you.
+A herdr-style agent list for [Rex](https://www.superlogical.com/rex). It puts a narrow panel on the right of a tab with one row per coding agent across all your sessions and remote hosts, and adds a key that jumps to whichever agent is waiting on you.
 
 ```
  🔴 1 waiting  ↑↓ · q
@@ -95,7 +95,7 @@ Then run `rex config reload`.
 
 | Key | Action | What it does |
 | --- | --- | --- |
-| `panel_key` | `agents_panel` | Show or hide the panel in every tab. New tabs get one too while it's on. |
+| `panel_key` | `agents_panel` | Show or hide the panel in the current tab. Tabs opened later start without one; `rex do agents_panel` from the CLI toggles every tab. |
 | `waiting_key` | `agents_waiting` | Go to the agent waiting on you. With several, pick one from a switcher. |
 | `remote_key` | `remote_session` | Open a new session on a remote host and go there. |
 
@@ -309,7 +309,7 @@ Claude Code sends plan limits on subscription plans; a window shows once Claude 
 ## How it works
 
 - `lua/rex-agents/init.lua` defines the three actions.
-- Turning the panel on starts `lua/rex-agents/collect.lua` with `rex do --all`. It adds a panel to every tab (and to tabs created later), listens for status, title, process and layout events, and writes the agent list to `$XDG_CACHE_HOME/rex-agents/state.json` (default `~/.cache`). It exits once the last panel closes.
+- Turning the panel on starts `lua/rex-agents/collect.lua` with `rex do --all`. It adds a panel to every tab open at the time, listens for status, title, process and layout events, and writes the agent list to `$XDG_CACHE_HOME/rex-agents/state.json` (default `~/.cache`). It exits once the last panel closes.
 - Remote hosts send no events to this server, so every 3 seconds the collector runs `lua/rex-agents/remote.lua` with `rex do` to poll them. Each poll gets a fresh connection, so the list recovers by itself after the machine sleeps or the network changes. A host that doesn't answer shows as unreachable and is tried again after 30 seconds. `lua/rex-agents/scan.lua` holds the scanning code both share.
 - Lua actions in `init.lua` can't reach other hosts, so `agents_waiting` and `remote_session` do that part through the `rex` CLI (`lua/rex-agents/waiting.lua`).
 - Each panel runs `bin/rex-agents`, which redraws whenever that file changes. Every 30 seconds one panel (whichever takes the lock) rereads usage into `usage.json` beside it.

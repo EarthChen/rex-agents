@@ -30,6 +30,9 @@ local ORBIT_LABEL = "agents-orbit"
 local ORBIT_COMMAND = rex.args.orbit
 if type(ORBIT_COMMAND) == "string" then ORBIT_COMMAND = rex.json.decode(ORBIT_COMMAND) end
 local ORBIT_HEIGHT = math.min(math.max(tonumber(rex.args.orbit_height) or 0.3, 0.1), 0.9)
+-- With session= and window=, add a panel only to that tab (toggling one tab).
+local ONLY_SESSION = rex.args.session
+local ONLY_WINDOW = rex.args.window
 local STATE_DIR = (os.getenv("XDG_CACHE_HOME") or (os.getenv("HOME") .. "/.cache")) .. "/rex-agents"
 local STATE = STATE_DIR .. "/state.json"
 
@@ -57,6 +60,7 @@ local REMOTE_TIMEOUT = 8  -- seconds a poll may take before it's stopped
 local REMOTE_RETRY = 30   -- seconds to leave out a host that failed to answer
 
 local dirty = true
+local panel_sessions = {} -- session id -> true once an agents pane was seen in it
 
 local function has_block(window, label)
   for _, layer in ipairs(window.layers) do
@@ -91,6 +95,7 @@ local function panel_ratio(sid, layout)
 end
 
 local function add_panel(sid, window)
+  panel_sessions[sid] = true
   if has_panel(window) then return end
   for _, layer in ipairs(window.layers) do
     if layer.kind == "tiled" and layer.layout then
@@ -213,14 +218,9 @@ rex.on("session_view_changed", function()
   write_state(snapshot())
 end)
 
-rex.on("session_destroyed", function(ctx, ev) scan.forget(nil, ev.session_id) end)
-
-rex.on("window_created", function(ctx, ev)
-  if owner() ~= TOKEN then return end -- a newer collector adds the panel
-  local view = rex.session.view{ session_id = ctx.session_id }
-  for _, w in ipairs(view and view.windows or {}) do
-    if w.window_id == ev.window_id then add_panel(ctx.session_id, w) end
-  end
+rex.on("session_destroyed", function(ctx, ev)
+  scan.forget(nil, ev.session_id)
+  panel_sessions[ev.session_id] = nil
 end)
 
 -- An orbit pane goes with its tab's panel, as when q closes the panel.
@@ -236,11 +236,73 @@ local function close_lone_orbits()
   end
 end
 
+-- The panel is a list of agents, not a place to work: it never stays as the
+-- only pane of a tab or session. A tab whose blocks are all panels closes, and
+-- a session left with no tabs (after q closed the panel too) is destroyed.
+local closing = {}
+
+local function is_panel_block(b)
+  return b.label == PANEL_LABEL or b.label == ORBIT_LABEL
+end
+
+local function has_other_block(window)
+  for _, layer in ipairs(window.layers or {}) do
+    for _, b in ipairs(layer.blocks or {}) do
+      if not is_panel_block(b) then return true end
+    end
+  end
+  return false
+end
+
+local function close_panel_only_tabs()
+  for _, s in ipairs(scan.sessions(rex)) do
+    local sid = s.session_id
+    if not closing[sid] then
+      local view = rex.session.view{ session_id = sid }
+      local windows = view and view.windows or {}
+      local close = {}
+      for _, w in ipairs(windows) do
+        for _, layer in ipairs(w.layers or {}) do
+          for _, b in ipairs(layer.blocks or {}) do
+            if is_panel_block(b) then panel_sessions[sid] = true end
+          end
+        end
+        if not has_other_block(w) then close[#close + 1] = w.window_id end
+      end
+      local empty = #windows == 0 and panel_sessions[sid]
+      if #close > 0 or empty then
+        closing[sid] = true
+        for _, wid in ipairs(close) do
+          rex.call("session.close_window", { session_id = sid, window_id = wid })
+        end
+        local left = rex.session.view{ session_id = sid }
+        if not (left and #(left.windows or {}) > 0) then
+          rex.call("session.destroy", { session_id = sid })
+          panel_sessions[sid] = nil
+          scan.forget(nil, sid)
+        end
+        closing[sid] = nil
+      end
+    end
+  end
+end
+
+-- One bad session must not stop the rest from being checked. A block closed
+-- while the collector was busy or not attached still gets caught by the
+-- periodic check below.
+local function sweep_panel_only_tabs()
+  local ok, err = pcall(close_panel_only_tabs)
+  if not ok then rex.log("warn", "rex-agents: closing panel-only tabs failed: " .. tostring(err)) end
+end
+
 rex.on("block_closed", function()
   mark()
   close_lone_orbits()
+  sweep_panel_only_tabs()
   if not any_panel() then rex.stop() end
 end)
+
+rex.every(2, sweep_panel_only_tabs)
 
 -- Coalesce bursts of events into at most one write per quarter second.
 rex.every(0.25, function()
@@ -265,10 +327,12 @@ do
   f:write(TOKEN, "\n")
   f:close()
 end
-poll_remotes()
 for _, s in ipairs(scan.sessions(rex)) do
-  local view = rex.session.view{ session_id = s.session_id }
-  for _, w in ipairs(view and view.windows or {}) do
-    add_panel(s.session_id, w)
+  if not ONLY_SESSION or s.session_id == ONLY_SESSION then
+    local view = rex.session.view{ session_id = s.session_id }
+    for _, w in ipairs(view and view.windows or {}) do
+      if not ONLY_WINDOW or w.window_id == ONLY_WINDOW then add_panel(s.session_id, w) end
+    end
   end
 end
+poll_remotes()
