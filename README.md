@@ -37,7 +37,7 @@ A herdr-style agent list for [Rex](https://www.superlogical.com/rex). It puts a 
 - **Follows you:** `▶` marks the agent in the focused pane, and the selection moves there when focus moves.
 - **Jump anywhere:** `1`–`9`, or `↑`/`↓` then `Enter`, focuses that agent's pane, in any session, tab or host.
 - **Remote hosts too:** each of your other Rex servers (`rex hosts`) gets its own section below a divider, with its agents and its other sessions, or "unreachable" when it doesn't answer. Jumping to a row opens that host's session. Another key opens a new session on a remote host. See [Remote hosts](#remote-hosts).
-- **Go to the waiting agent:** one key jumps straight there when one agent is waiting, or opens a small floating switcher when several are.
+- **Go to the waiting agent:** one key jumps straight there when one agent is waiting, or opens a picker when several are: Rex's command palette by default, or fzf in a floating pane.
 - **Usage at the bottom:** plan limits (5-hour and weekly) as bars that turn yellow then red, and today's input and output tokens, for Claude Code and Codex. Read from the files those tools keep, like [ai-usage](https://github.com/trishtzy/ai-usage), with no API keys.
 - **Cheap:** one collector script listens to Rex events and writes the list to a file; each tab's panel only watches that file.
 
@@ -49,6 +49,7 @@ Agents appear when they report their status with Rex's [program status protocol]
 - Python 3 on the machine running the Rex server (on each host, for panels there)
 - `git`, for the branch line
 - `jq`, only for saving Claude Code's plan limits (see [Usage section](#usage-section))
+- `fzf`, only for the floating picker; without it the built-in picker is used
 
 ## Install
 
@@ -96,7 +97,7 @@ Then run `rex config reload`.
 | Key | Action | What it does |
 | --- | --- | --- |
 | `panel_key` | `agents_panel` | Show or hide the panel in the current tab. Tabs opened later start without one; `rex do agents_panel` from the CLI toggles every tab. |
-| `waiting_key` | `agents_waiting` | Go to the agent waiting on you. With several, pick one from a switcher. |
+| `waiting_key` | `agents_waiting` | Go to the agent waiting on you. With several, pick one in the picker (see [Picker](#picker)). |
 | `remote_key` | `remote_session` | Open a new session on a remote host and go there. |
 
 The actions are also in the command palette ("Toggle Agents Panel", "Go to Waiting Agent", "New Session on Remote Host") and can be run with `rex do agents_panel`.
@@ -125,7 +126,16 @@ In the panel:
 | `Space` / `f` | Fold or unfold the selected agent's repository rows |
 | `q` | Close this tab's panel |
 
-In the switcher, `Esc` closes it. Pressing the waiting key again closes it too.
+In the picker, `Esc` cancels. In the floating picker, pressing the waiting key again closes it too.
+
+## Picker
+
+`agents_waiting` picks an agent in one of two ways, set by the `picker` option:
+
+- **`native`** (default) lists the agents in Rex's command palette with `rex.ui.pick`. Each row shows the agent's name, its state (`waiting`, `working`, `done`, `failed`, `idle`) at the far end, and the app name under it, plus the waiting reason and remote host when they apply (for example `claude-code · needs approval: Bash: k… · ⇄ studio`). Rex's palette icon set has no brand or status glyphs, so every row uses the `terminal` icon. It needs a Rex app that can show palette prompts (server API revision 17 or later). When Rex can't ask there, and in a remote session's tab, the picker falls back to the float. In the palette, `Esc` cancels; pressing the waiting key again while it is open reports that Rex is already asking something.
+- **`float`** opens a floating pane and picks with fzf, the same look as [rex-worktrunk](https://github.com/haxybaxy/rex-worktrunk). It needs `fzf` on your login shell's `PATH`; without it, the built-in picker runs in the same float. Pressing the waiting key again closes the float.
+
+In a remote session, the switcher can't be shown, so the waiting key jumps to the first waiting agent across all hosts instead.
 
 ## Options
 
@@ -136,6 +146,7 @@ In the switcher, `Esc` closes it. Pressing the waiting key again closes it too.
 | `remote_key` | none | Key for `remote_session`. Without it, no key is bound. |
 | `remote_host` | first host | The host `remote_session` uses when not given one. |
 | `panel_columns` | `29` | Width of the panel, in columns. |
+| `picker` | `native` | How `agents_waiting` picks: `native` in Rex's command palette, or `float` with fzf in a floating pane. See [Picker](#picker). |
 | `repository_rows` | `true` | List the first-level git checkouts under an agent whose folder holds two or more. |
 | `side` | `right` | Side of each tab the panel opens on: `right` or `left`. |
 | `rex_bin` | found automatically | Path to the `rex` binary, if it isn't found. |
@@ -308,7 +319,7 @@ Claude Code sends plan limits on subscription plans; a window shows once Claude 
 
 ## How it works
 
-- `lua/rex-agents/init.lua` defines the three actions.
+- `lua/rex-agents/init.lua` defines the three actions. The picker asks in the command palette with `rex.ui.pick`, and falls back to a float running `bin/rex-agents --pick`, which picks with fzf when it's on `PATH` and otherwise draws its own list.
 - Turning the panel on starts `lua/rex-agents/collect.lua` with `rex do --all`. It adds a panel to every tab open at the time, listens for status, title, process and layout events, and writes the agent list to `$XDG_CACHE_HOME/rex-agents/state.json` (default `~/.cache`). It exits once the last panel closes.
 - Remote hosts send no events to this server, so every 3 seconds the collector runs `lua/rex-agents/remote.lua` with `rex do` to poll them. Each poll gets a fresh connection, so the list recovers by itself after the machine sleeps or the network changes. A host that doesn't answer shows as unreachable and is tried again after 30 seconds. `lua/rex-agents/scan.lua` holds the scanning code both share.
 - Lua actions in `init.lua` can't reach other hosts, so `agents_waiting` and `remote_session` do that part through the `rex` CLI (`lua/rex-agents/waiting.lua`).

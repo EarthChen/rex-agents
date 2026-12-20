@@ -20,6 +20,7 @@ import glob
 import json
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -1195,10 +1196,62 @@ def pick(rows):
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
+FZF_ARGS = [
+    "--ansi", "--reverse", "--info=inline",
+    "--prompt=agents ❯ ",
+    "--header=↵ jump · type to filter · esc cancel",
+]
+
+
+def pick_line(row):
+    """One fzf line for an agent row, coloured like the panel."""
+    icon = ICON.get(row.get("state"), UNKNOWN_ICON)
+    name = agent_icon(row.get("app"))
+    label = agent_name(row)
+    host = f" {HINT}⇄ {row['server']}\x1b[0m" if row.get("server") else ""
+    if row.get("state") == "blocked":
+        reason = WAITING_LABEL.get(row.get("kind"), "needs input")
+        if row.get("msg"):
+            reason = f"{reason}: {row['msg']}"
+        return f"{icon} {name} {WAITING_TEXT}{label}\x1b[0m {DETAIL}{reason}\x1b[0m{host}"
+    return f"{icon} {name} {NAME}{label}\x1b[0m {DETAIL}{row.get('app') or ''}\x1b[0m{host}"
+
+
+def pick_fzf(rows):
+    """Pick with fzf in this pane. Returns False when fzf isn't on PATH (or
+    there's nothing to pick), so the caller falls back to the built-in picker."""
+    if not rows:
+        return False
+    exe = shutil.which("fzf")
+    if not exe:
+        return False
+    # The index in the first field, hidden from fzf by --with-nth, tells which
+    # row was picked.
+    lines = [f"{i}\t{pick_line(row)}" for i, row in enumerate(rows)]
+    out = subprocess.run(
+        [exe, "--delimiter=\t", "--with-nth=2..", *FZF_ARGS],
+        input="\n".join(lines) + "\n", capture_output=True, text=True,
+    )
+    if out.returncode != 0 or not out.stdout.strip():
+        return True  # cancelled or no match: nothing to jump to
+    try:
+        row = rows[int(out.stdout.split("\t", 1)[0].strip())]
+    except (ValueError, IndexError):
+        return True
+    thread = jump(row)
+    if thread:
+        thread.join()
+    return True
+
+
 if __name__ == "__main__":
     try:
         if len(sys.argv) >= 3 and sys.argv[1] == "--pick":
-            pick(json.loads(sys.argv[2]))
+            rows = json.loads(sys.argv[2])
+            sys.stdout.write("\x1b]2;Agents\x07")
+            sys.stdout.flush()
+            if not pick_fzf(rows):
+                pick(rows)
         else:
             main()
     except KeyboardInterrupt:

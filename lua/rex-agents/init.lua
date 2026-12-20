@@ -122,6 +122,60 @@ local function current_tab(opts, ctx)
   return sid, nil
 end
 
+-- The name an agent row shows: the agent's conversation name from its
+-- terminal title (Claude's /rename sets it), falling back to the Rex session
+-- name. Same rule as bin/rex-agents.
+local function agent_name(row)
+  local title = (row.title or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  local head, rest = title:match("^(%S+) (.+)$")
+  if rest and head and not head:find("%w") then title = rest end
+  local slug = title:lower():gsub(" ", "-")
+  if title == "" or slug == row.app or slug == "claude-code" or slug == "codex"
+     or slug == "opencode" or slug == "pi" then
+    return row.session or ""
+  end
+  return title
+end
+
+local WAITING_LABEL = { permission = "needs approval", question = "has a question", auth = "needs a login" }
+
+-- Rex's picker icon set has no status glyphs (document, folder, branch,
+-- terminal, code, server, database, package, globe, link, person, tag, clock,
+-- star, gear, plus), so the state goes in the row's detail text instead.
+local STATE_LABEL = { blocked = "waiting", error = "failed", done = "done", working = "working", idle = "idle" }
+
+
+local function waiting_reason(row)
+  local reason = WAITING_LABEL[row.kind] or "needs input"
+  if row.msg and row.msg ~= "" then reason = reason .. ": " .. row.msg end
+  return reason
+end
+
+-- Focus the agent's pane, on its host when it's a remote one, and switch the
+-- app to its session. Through the CLI, which reaches either machine whichever
+-- session the action was started from.
+local function jump_to(opts, a)
+  local argv = a.server and { "-S", a.server } or {}
+  for _, v in ipairs({ "focus", "-s", a.session_id, a.block_id }) do argv[#argv + 1] = v end
+  run_rex(opts, argv)
+  rex.client.queue("session.select", { session_id = a.session_id, window_id = a.window_id })
+end
+
+-- Rex lists at most this many items.
+local MAX_ITEMS = 2000
+
+-- Ask in the command palette. Returns the picked item's id, nil when the
+-- person didn't answer, or nil, true when Rex can't ask and the float should.
+-- Never call it inside pcall: Rex can only pause an action outside one.
+local function ask(prompt)
+  local answer, why, detail = rex.ui.pick(prompt)
+  if answer ~= nil then return answer end
+  if why == "cancelled" or why == "timeout" then return nil end
+  if why == "unsupported" or why == "no_client" then return nil, true end
+  if why == "busy" then error("Rex is already asking something", 0) end
+  error("Rex couldn't ask: " .. tostring(detail or why), 0)
+end
+
 -- Starts a collector, which adds a panel to every tab without one, or only to
 -- the tab named by extra (session=<id>, window=<id>).
 local function start_collector(opts, columns, side, repository_rows, extra)
@@ -146,6 +200,10 @@ function M.setup(opts)
     error("rex-agents: side must be \"left\" or \"right\"", 0)
   end
   local repository_rows = opts.repository_rows ~= false
+  local picker = opts.picker or "native"
+  if picker ~= "native" and picker ~= "float" then
+    error("rex-agents: picker must be \"native\" or \"float\"", 0)
+  end
 
   rex.action{
     name        = "agents_panel",
@@ -212,7 +270,7 @@ function M.setup(opts)
   rex.action{
     name        = "agents_waiting",
     title       = "Go to Agent",
-    description = "Jump to the agent waiting on you, or pick any agent; press again to close the switcher.",
+    description = "Jump to the agent waiting on you, or pick any agent.",
     run         = function(ctx, args)
       -- Like agents_panel, a second press closes what the first one opened.
       local pickers = {}
@@ -243,14 +301,38 @@ function M.setup(opts)
       local remote = remote_host(opts, ctx)
       if remote and #agents == 0 then return end
       if #agents == 1 or remote then
-        local a = agents[1]
-        -- Through the CLI, which reaches either machine whichever session
-        -- the action was started from.
-        local argv = a.server and { "-S", a.server } or {}
-        for _, v in ipairs({ "focus", "-s", a.session_id, a.block_id }) do argv[#argv + 1] = v end
-        run_rex(opts, argv)
-        rex.client.queue("session.select", { session_id = a.session_id, window_id = a.window_id })
+        jump_to(opts, agents[1])
         return
+      end
+
+      -- The native picker lists in Rex's command palette, and falls back to
+      -- the float when Rex can't ask there (see README's Picker section).
+      if picker == "native" and rex.ui and rex.ui.pick then
+        local items, by_id = {}, {}
+        for _, a in ipairs(agents) do
+          if #items >= MAX_ITEMS then break end
+          by_id[a.block_id] = a
+          local parts = { a.app or "" }
+          if a.state == "blocked" then parts[#parts + 1] = waiting_reason(a) end
+          if a.server then parts[#parts + 1] = "⇄ " .. a.server end
+          items[#items + 1] = {
+            id       = a.block_id,
+            title    = agent_name(a),
+            subtitle = table.concat(parts, " · "),
+            detail   = STATE_LABEL[a.state] or a.state or "",
+            icon     = "terminal",
+          }
+        end
+        local answer, fallback = ask{
+          title       = "Go to Agent",
+          placeholder = "Pick an agent to focus",
+          items       = items,
+        }
+        if not fallback then
+          local a = answer and by_id[answer]
+          if a then jump_to(opts, a) end
+          return
+        end
       end
 
       local _, err = rex.session.new_layer{
